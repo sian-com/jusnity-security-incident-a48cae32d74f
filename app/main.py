@@ -126,7 +126,7 @@ def store_page(store_code: str):
         store = load_public_store(conn, store_code)
         if store is None:
             return not_found()
-        state = "closed" if store["status"] == "closed" else "open"
+        state = "open" if store["status"] == "open" else "closed"
         view = {k: store[k] for k in DISPLAY_SPEC[state]}
         record_view(conn, store_code, state, DISPLAY_SPEC[state])
     if state == "closed":

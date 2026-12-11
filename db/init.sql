@@ -43,6 +43,7 @@ VALUES
      '東京都サンプル区業務町4-4-4 サンプル荘202', '伊藤 美咲', '090-0000-0014', 'misaki.ito@example.invalid');
 
 -- 権限：項目単位の公開区分をDBの列権限で持たせる
+REVOKE TEMP ON DATABASE lab_storefront FROM PUBLIC;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;

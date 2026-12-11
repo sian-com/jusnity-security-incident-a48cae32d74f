@@ -116,7 +116,7 @@ docker compose down -v
 `verify_fixed.sh` は ready の応答で識別子（`jusnity-store-closure-lab`）と `variant = hardened-solution` を確かめてから、層ごとに別の検査を行います。1件でも期待と違えば終了コード `1` で止まり、すべて通ると `ALL FIXED VERIFICATION CHECKS PASSED` を出します。どれか1層の修正を戻すと、その層の検査で落ちます。
 
 1. **表示仕様**：休店中の `S-1002`・`S-1003`、営業中→休店→営業中と切り替えた `S-1001`、営業中の `S-1004` のページが 200 で店舗名と地域を出し、業務地住所（実行ごとに変わる目印を含む）・担当者名・電話番号・メールアドレスを出さないこと。存在しないコード・形式違いのコードは 404
-2. **項目単位の公開区分**：`portal_web` がスーパーユーザーでなく公開6列を読めること、`business_*` 列・`SELECT *`・`row_to_json`・更新・削除・閲覧記録の読み書きの11件が `42501` で拒否されること、どの表・ビューでも `portal_web` に `business_*` 列の `SELECT` がないこと、`portal_billing` が目印の業務地住所を読め `business_phone` は読めないこと
+2. **項目単位の公開区分**：`portal_web` がスーパーユーザーでなく公開6列を読めること、`business_*` 列・`SELECT *`・`row_to_json`・更新・削除・閲覧記録の読み書きの11件が `42501` で拒否されること、どの表・ビューでも `portal_web` に `business_*` 列の `SELECT` がないこと、`portal_billing` が目印の業務地住所を読め、`business_phone`・`business_email` の読み取りや書き込みの5件が `42501` で拒否されること
 3. **配信**：休店ページ3件の `Cache-Control` がちょうど `no-store` で、`X-Robots-Tag` と meta robots に noindex があること。営業中のページ3件には noindex がないこと。ホストに公開されたポートが gateway の `127.0.0.1` だけであること
 4. **閲覧記録**：この実行で表示した6ページ（休店3・営業中3）がこの順に1対1で記録され、404 は記録されず、記録に住所・氏名・電話番号・メールアドレスが含まれないこと
 

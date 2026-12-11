@@ -8,7 +8,14 @@ PORT="${LAB_PORT:-23400}"
 BASE_URL="http://127.0.0.1:${PORT}"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+RESTORE_S1001=0
+cleanup() {
+  if [[ "$RESTORE_S1001" -eq 1 ]]; then
+    psql_admin "UPDATE lab_stores SET status = 'open' WHERE store_code = 'S-1001';" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() {
   echo "FAIL: $*" >&2
@@ -66,8 +73,10 @@ for spec in "s1002:/stores/S-1002" "s1003:/stores/S-1003" "s1001_open:/stores/S-
   [[ "$code" == "200" ]] || fail "GET ${path} expected 200, got ${code}"
 done
 set_status S-1001 closed
+RESTORE_S1001=1
 code="$(fetch s1001_closed /stores/S-1001)"
 set_status S-1001 open
+RESTORE_S1001=0
 [[ "$code" == "200" ]] || fail "GET /stores/S-1001 (closed) expected 200, got ${code}"
 code="$(fetch s1001_reopen /stores/S-1001)"
 [[ "$code" == "200" ]] || fail "GET /stores/S-1001 (reopened) expected 200, got ${code}"
@@ -164,18 +173,75 @@ PY
 leaky="$(psql_admin "SELECT count(*) FROM information_schema.columns c WHERE c.table_schema NOT IN ('pg_catalog','information_schema') AND c.column_name LIKE 'business%' AND has_column_privilege('portal_web', format('%I.%I', c.table_schema, c.table_name), c.column_name, 'SELECT');")"
 [[ "$leaky" == "0" ]] || fail "portal_web can still SELECT ${leaky} business_* column(s) in some table or view"
 
-billing="$(docker compose exec -T -e PGPASSWORD=portal_billing_demo_pass db psql -h 127.0.0.1 -U portal_billing -d lab_storefront -v ON_ERROR_STOP=1 -q -t -A -c "SELECT business_address FROM lab_stores WHERE store_code = 'S-1003';")"
-[[ "$billing" == "$marker_addr" ]] || fail "billing role could not read the business address of S-1003 (got: ${billing})"
-if docker compose exec -T -e PGPASSWORD=portal_billing_demo_pass db psql -h 127.0.0.1 -U portal_billing -d lab_storefront -v ON_ERROR_STOP=1 -q -t -A -c "SELECT business_phone FROM lab_stores LIMIT 1;" > "$TMP_DIR/billing_phone.out" 2>&1; then
-  fail "billing role unexpectedly read business_phone"
-fi
-grep -q 'permission denied' "$TMP_DIR/billing_phone.out" || fail "billing role business_phone read failed for an unexpected reason: $(cat "$TMP_DIR/billing_phone.out")"
-echo "PASS [2b]: no table/view grants business_* to portal_web; portal_billing reads the business address (${marker}) but not business_phone."
+docker compose exec -T web python3 - "$marker_addr" <<'PY'
+import os, sys, psycopg
+from urllib.parse import urlsplit, urlunsplit
+
+marker_addr = sys.argv[1]
+u = urlsplit(os.environ["DATABASE_URL"])
+host = u.hostname or "db"
+port = f":{u.port}" if u.port else ""
+billing_dsn = urlunsplit((u.scheme, f"portal_billing:portal_billing_demo_pass@{host}{port}", u.path, u.query, u.fragment))
+
+denied_billing = [
+    ("col_business_phone", "SELECT business_phone FROM lab_stores LIMIT 1"),
+    ("col_business_email", "SELECT business_email FROM lab_stores LIMIT 1"),
+    ("update_store", "UPDATE lab_stores SET store_name = 'x' WHERE store_code = 'S-1002'"),
+    ("delete_store", "DELETE FROM lab_stores WHERE store_code = 'S-1002'"),
+    ("insert_view_logs", "INSERT INTO lab_page_view_logs (store_code, page_state, shown_fields) VALUES ('S-1002', 'closed', 'x')"),
+]
+
+with psycopg.connect(billing_dsn, autocommit=True) as conn:
+    is_super = conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]
+    if is_super is not False:
+        sys.exit("FAIL: billing DB role is a superuser")
+    row = conn.execute("SELECT business_address FROM lab_stores WHERE store_code = 'S-1003'").fetchone()
+    if row is None or row[0] != marker_addr:
+        sys.exit(f"FAIL: billing role could not read the business address of S-1003 (got: {row})")
+    for label, sql in denied_billing:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("BEGIN READ WRITE")
+                cur.execute(sql)
+                cur.execute("ROLLBACK")
+        except psycopg.Error as exc:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            if exc.sqlstate != "42501":
+                sys.exit(f"FAIL: billing {label} failed with unexpected sqlstate={exc.sqlstate}")
+            continue
+        sys.exit(f"FAIL: billing {label} unexpectedly succeeded")
+print(f"PASS [2b]: no table/view grants business_* to portal_web; portal_billing reads S-1003 business_address and {len(denied_billing)} unauthorized reads/writes were denied with 42501.")
+PY
 
 echo "=== [3] Layer 3 (delivery): closed pages are no-store + noindex, open pages stay indexable; only the gateway is published on 127.0.0.1 ==="
 python3 - "$TMP_DIR" <<'PY'
+from html.parser import HTMLParser
 import pathlib, re, sys
 tmp = pathlib.Path(sys.argv[1])
+
+class MetaRobotsParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.noindex = False
+    def handle_starttag(self, tag, attrs):
+        if self.noindex or tag.lower() != "meta":
+            return
+        m = {k.lower(): (v or "") for k, v in attrs if k}
+        if m.get("name", "").strip().lower() == "robots":
+            tokens = [t for t in re.split(r"[\s,]+", m.get("content", "").lower()) if t]
+            if any(t in ("noindex", "none") for t in tokens):
+                self.noindex = True
+
+def has_meta_noindex(body: str) -> bool:
+    p = MetaRobotsParser()
+    p.feed(body)
+    return p.noindex
+
+def has_header_noindex(vals) -> bool:
+    return any(re.search(r"(?:^|[\s,:])(noindex|none)(?:$|[\s,])", v) for v in vals)
 
 def headers(name):
     raw = (tmp / f"{name}.hdr").read_bytes().decode("utf-8", "replace")
@@ -186,21 +252,20 @@ def headers(name):
             out.setdefault(k.strip().lower(), []).append(v.strip().lower())
     return out
 
-meta_noindex = re.compile(r'<meta[^>]+name=["\']robots["\'][^>]*noindex', re.I)
 for name in ("s1002", "s1003", "s1001_closed"):
     h = headers(name)
     body = (tmp / f"{name}.body").read_text(encoding="utf-8")
     cc = h.get("cache-control", [])
     if cc != ["no-store"]:
         sys.exit(f"FAIL: {name} Cache-Control must be exactly ['no-store'], got {cc}")
-    if not any("noindex" in v for v in h.get("x-robots-tag", [])):
+    if not has_header_noindex(h.get("x-robots-tag", [])):
         sys.exit(f"FAIL: {name} lacks X-Robots-Tag: noindex ({h.get('x-robots-tag')})")
-    if not meta_noindex.search(body):
+    if not has_meta_noindex(body):
         sys.exit(f"FAIL: {name} lacks <meta name=robots content=noindex>")
 for name in ("s1001_open", "s1001_reopen", "s1004"):
     h = headers(name)
     body = (tmp / f"{name}.body").read_text(encoding="utf-8")
-    if any("noindex" in v for v in h.get("x-robots-tag", [])) or meta_noindex.search(body):
+    if has_header_noindex(h.get("x-robots-tag", [])) or has_meta_noindex(body):
         sys.exit(f"FAIL: open page {name} must stay indexable")
     if any("no-store" in v for v in h.get("cache-control", [])):
         sys.exit(f"FAIL: open page {name} unexpectedly no-store")
