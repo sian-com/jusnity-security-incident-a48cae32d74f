@@ -16,8 +16,8 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱性のある構成のみ** ＋ `scripts/reproduce.sh` | 不具合の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main` | **脆弱性のある構成のみ** ＋ `scripts/reproduce.sh` | 不具合の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
 
 ## 構成図（`main` ブランチ）
 
@@ -33,6 +33,31 @@
 ```
 
 `lab_stores` の公開項目は `store_code`・`store_name`・`status`・`catch_copy`・`public_area`（都道府県と市区町村まで）・`reopen_note`、非公開項目は `business_address`（請求書の送付・事務連絡のための業務地住所）・`business_contact_name`・`business_phone`・`business_email` です。営業中のページは公開項目だけを出しますが、休店ページだけが業務地住所を「所在地」として出します。
+
+## 構成図（`solution` ブランチ）
+
+```text
+[ブラウザ / 検索エンジンのクローラー]
+   │  GET /stores/S-1002（休店中のストア）
+   ▼
+[Nginx gateway 127.0.0.1:23400]  ← Cache-Control を上書きしない（状態ごとの判断はアプリに任せる）
+   ▼
+[FastAPI web :8000（内部のみ）]  ← 層1：状態ごとの表示仕様（休店：店舗名・地域・案内文）
+   │                               層3：休店ページは Cache-Control: no-store ＋ X-Robots-Tag: noindex, noarchive ＋ meta robots
+   │                               層4：閲覧ごとに store_code・page_state・shown_fields（項目名だけ）を記録
+   ▼
+[PostgreSQL db :5432（内部のみ）] ← 層2：portal_web は公開6列の SELECT と閲覧記録の INSERT だけ（business_* は 42501）
+                                    portal_billing は store_code・store_name・business_address・business_contact_name の SELECT だけ
+```
+
+### `solution` で残る権限（最小権限の範囲）
+
+| ロール | 残る権限 | 持たない権限 |
+|---|---|---|
+| `portal_web`（公開ページ） | `lab_stores` の `store_code`・`store_name`・`status`・`catch_copy`・`public_area`・`reopen_note` の `SELECT`、`lab_page_view_logs` の `store_code`・`page_state`・`shown_fields` への `INSERT` と採番用シーケンスの `USAGE`、`pg_catalog` など PostgreSQL 標準の参照 | `business_*` 列の `SELECT`、`lab_stores` の更新・削除、閲覧記録の読み取り・更新・削除、スーパーユーザー |
+| `portal_billing`（請求書の送付などの社内処理） | `lab_stores` の `store_code`・`store_name`・`business_address`・`business_contact_name` の `SELECT` | `business_phone`・`business_email` の `SELECT`、すべての書き込み |
+
+検証の範囲：`verify_fixed.sh` は上の拒否を SQLSTATE `42501` で1件ずつ確かめ、ホストに公開されているのが gateway の `127.0.0.1:${LAB_PORT}` だけであることを `docker inspect` で確かめます。外向き通信の遮断やネットワーク分離は扱っていません。閲覧記録は教材用の最小実装で、保存期間・閲覧者の識別（IPアドレスなど）・改ざん検知は実装していません。
 
 ## 公式発表の事実と教材用に創作した実装の境界
 
@@ -53,7 +78,9 @@
 
 ## 演習の手順
 
-### 1. 脆弱性のある構成を起動して不具合を再現する
+### 1. 脆弱性のある構成を起動して不具合を再現する（`main` ブランチ）
+
+`scripts/reproduce.sh` は `main` ブランチにだけあります。
 
 ```bash
 docker compose up -d --build
@@ -85,6 +112,13 @@ docker compose up -d --build
 ./scripts/verify_fixed.sh
 docker compose down -v
 ```
+
+`verify_fixed.sh` は ready の応答で識別子（`jusnity-store-closure-lab`）と `variant = hardened-solution` を確かめてから、層ごとに別の検査を行います。1件でも期待と違えば終了コード `1` で止まり、すべて通ると `ALL FIXED VERIFICATION CHECKS PASSED` を出します。どれか1層の修正を戻すと、その層の検査で落ちます。
+
+1. **表示仕様**：休店中の `S-1002`・`S-1003`、営業中→休店→営業中と切り替えた `S-1001`、営業中の `S-1004` のページが 200 で店舗名と地域を出し、業務地住所（実行ごとに変わる目印を含む）・担当者名・電話番号・メールアドレスを出さないこと。存在しないコード・形式違いのコードは 404
+2. **項目単位の公開区分**：`portal_web` がスーパーユーザーでなく公開6列を読めること、`business_*` 列・`SELECT *`・`row_to_json`・更新・削除・閲覧記録の読み書きの11件が `42501` で拒否されること、どの表・ビューでも `portal_web` に `business_*` 列の `SELECT` がないこと、`portal_billing` が目印の業務地住所を読め `business_phone` は読めないこと
+3. **配信**：休店ページ3件の `Cache-Control` がちょうど `no-store` で、`X-Robots-Tag` と meta robots に noindex があること。営業中のページ3件には noindex がないこと。ホストに公開されたポートが gateway の `127.0.0.1` だけであること
+4. **閲覧記録**：この実行で表示した6ページ（休店3・営業中3）がこの順に1対1で記録され、404 は記録されず、記録に住所・氏名・電話番号・メールアドレスが含まれないこと
 
 ## 関連リンク（Jusnity）
 

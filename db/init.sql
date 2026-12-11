@@ -42,9 +42,17 @@ VALUES
     ('S-1004', 'サンプル文具店', 'open', '学用品と事務用品の架空の文具店です。', '東京都サンプル区', '',
      '東京都サンプル区業務町4-4-4 サンプル荘202', '伊藤 美咲', '090-0000-0014', 'misaki.ito@example.invalid');
 
--- 権限：公開ページ用のロールにも、表のすべての列（業務地住所を含む）を読む権限を渡している
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO portal_web;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO portal_web;
+-- 権限：項目単位の公開区分をDBの列権限で持たせる
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO portal_web, portal_billing;
 
--- 請求書の送付など、業務地住所を本来の目的で使う社内処理のロール
-GRANT SELECT ON lab_stores TO portal_billing;
+-- 公開ページ用ロール：公開項目の列だけを読める。business_* 列・更新・削除の権限はない
+GRANT SELECT (store_code, store_name, status, catch_copy, public_area, reopen_note) ON lab_stores TO portal_web;
+-- 閲覧記録は追記だけ（読み取り・更新・削除はできない）
+GRANT INSERT (store_code, page_state, shown_fields) ON lab_page_view_logs TO portal_web;
+GRANT USAGE ON SEQUENCE lab_page_view_logs_log_id_seq TO portal_web;
+
+-- 請求書の送付など、業務地住所を本来の目的で使う社内処理のロール（読み取りだけ）
+GRANT SELECT (store_code, store_name, business_address, business_contact_name) ON lab_stores TO portal_billing;
