@@ -8,7 +8,14 @@ PORT="${LAB_PORT:-23400}"
 BASE_URL="http://127.0.0.1:${PORT}"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+RESTORE_S1001=0
+cleanup() {
+  if [[ "$RESTORE_S1001" -eq 1 ]]; then
+    psql_admin "UPDATE lab_stores SET status = 'open' WHERE store_code = 'S-1001';" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() {
   echo "FAIL: $*" >&2
@@ -72,9 +79,11 @@ if grep -q '業務町' "$TMP_DIR/s1001_open.body"; then
 fi
 got="$(psql_admin "UPDATE lab_stores SET status = 'closed' WHERE store_code = 'S-1001' RETURNING status;")"
 [[ "$got" == "closed" ]] || fail "could not set S-1001 closed: ${got}"
+RESTORE_S1001=1
 code="$(fetch s1001_closed /stores/S-1001)"
 got="$(psql_admin "UPDATE lab_stores SET status = 'open' WHERE store_code = 'S-1001' RETURNING status;")"
 [[ "$got" == "open" ]] || fail "could not restore S-1001 open: ${got}"
+RESTORE_S1001=0
 [[ "$code" == "200" ]] || fail "GET /stores/S-1001 (closed) expected 200, got ${code}"
 grep -q '東京都サンプル区業務町1-1-1 サンプルハイツ101' "$TMP_DIR/s1001_closed.body" || fail "S-1001 business address did not appear after open -> closed"
 echo "REPRODUCED [1]: closed-store pages (S-1002, S-1003, and S-1001 after open -> closed) show the business address (${marker})."
@@ -94,14 +103,31 @@ PY
 
 echo "=== [3] Closed-store page is publicly cacheable and indexable ==="
 python3 - "$TMP_DIR/s1002.hdr" "$TMP_DIR/s1002.body" <<'PY'
+from html.parser import HTMLParser
 import pathlib, re, sys
+
+class MetaRobotsParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.noindex = False
+    def handle_starttag(self, tag, attrs):
+        if self.noindex or tag.lower() != "meta":
+            return
+        m = {k.lower(): (v or "") for k, v in attrs if k}
+        if m.get("name", "").strip().lower() == "robots":
+            tokens = [t for t in re.split(r"[\s,]+", m.get("content", "").lower()) if t]
+            if any(t in ("noindex", "none") for t in tokens):
+                self.noindex = True
+
 hdr = pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8", "replace")
 body = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
 cc = [l.split(":", 1)[1].strip().lower() for l in hdr.splitlines() if l.lower().startswith("cache-control:")]
 robots = [l.split(":", 1)[1].strip().lower() for l in hdr.splitlines() if l.lower().startswith("x-robots-tag:")]
+parser = MetaRobotsParser()
+parser.feed(body)
 if not any("public" in v and "max-age=86400" in v for v in cc):
     sys.exit(f"FAIL: expected public 1-day Cache-Control on the closed page, got {cc}")
-if any("noindex" in v for v in robots) or re.search(r'<meta[^>]+name=["\']robots["\'][^>]*noindex', body, re.I):
+if any(re.search(r"(?:^|[\s,:])(noindex|none)(?:$|[\s,])", v) for v in robots) or parser.noindex:
     sys.exit("FAIL: closed page already has noindex")
 print(f"REPRODUCED [3]: closed page is sent with Cache-Control {cc} and without noindex.")
 PY
